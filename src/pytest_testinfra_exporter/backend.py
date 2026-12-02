@@ -185,17 +185,19 @@ class AbstractStorageBackend(ABC):
         """
 
     @abstractmethod
-    def save_results(self, run_id: str, results: List[TestResultRecord]) -> None:
-        """Persist a batch of test result records.
+    def save_results(self, run_id: str, results: List[TestResultRecord]) -> bool:
+        """Commit completed test results and update the run's counters.
 
-        :param run_id: Run identifier associated with all records.
-        :param results: Normalized result records accumulated by the reporter.
+        :param run_id: Run identifier.
+        :param results: Normalized records. The reporter sends one at each teardown.
+        :return: Whether the write committed.
         """
 
     @abstractmethod
     def session_finish(self, run_id: str, counters: Dict[str, Any]) -> None:
-        """Persist run counters and finish backend resources.
+        """Mark a fully reported run as finished and release backend resources.
 
         :param run_id: Run identifier.
-        :param counters: Aggregated counts and timestamps.
+        :param counters: Run completion metadata (``finished_at``). Outcome counts
+            are already committed with the results.
         """
