@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import datetime as dt
 import warnings
-from typing import Dict, List, Optional
+from typing import List, Optional
 
-from sqlalchemy import delete, insert, update
+from sqlalchemy import delete, insert, select, update
 
 from ..backend import AbstractStorageBackend, resolve_report_tz_spec
 from ..database import hosts, test_result_markers, test_results, test_runs, tests
 from ..engine import create_backend_engine
 from ..models import MarkerDef, TestResultRecord, TestRunSummary
 from ..timezones import DEFAULT_TZ, now_naive, parse_timezone
+
+
+_STATUS_COUNTERS = {
+    "pass": test_runs.c.passed_count,
+    "fail": test_runs.c.failed_count,
+    "skipped": test_runs.c.skipped_count,
+    "error": test_runs.c.errored_count,
+}
 
 
 def _normalize_marker_value(value):
@@ -33,7 +41,7 @@ class SQLAlchemyBackend(AbstractStorageBackend):
         self._engine = None
         self._enabled = True
         self._disabled_reason = None
-        self._results_saved = True
+        self._write_failed = False
 
     @property
     def enabled(self) -> bool:
@@ -73,6 +81,7 @@ class SQLAlchemyBackend(AbstractStorageBackend):
     def session_start(self, run_summary: TestRunSummary) -> None:
         if not self._enabled or self._engine is None:
             return
+        self._write_failed = False
         try:
             with self._engine.begin() as connection:
                 connection.execute(
@@ -121,47 +130,58 @@ class SQLAlchemyBackend(AbstractStorageBackend):
         if marker_rows:
             connection.execute(insert(test_result_markers), marker_rows)
 
-    def save_results(self, run_id: str, results: List[TestResultRecord]) -> None:
+    def _update_run_counts(self, connection, run_id, previous_status, status):
+        """Count a new result or move an existing one between status counters."""
+        changes = {}
+        if previous_status is None:
+            changes[test_runs.c.total_tests] = test_runs.c.total_tests + 1
+        for outcome, column in _STATUS_COUNTERS.items():
+            delta = int(status == outcome) - int(previous_status == outcome)
+            if delta:
+                changes[column] = column + delta
+        if changes:
+            connection.execute(
+                update(test_runs).where(test_runs.c.run_id == run_id).values(changes)
+            )
+
+    def _save_result(self, connection, run_id: str, result: TestResultRecord) -> None:
+        host_id = self._upsert_host(connection, result.host_name)
+        test_id = self._upsert_test(connection, result)
+        previous_status = connection.execute(
+            select(test_results.c.status).where(
+                test_results.c.run_id == run_id,
+                test_results.c.host_id == host_id,
+                test_results.c.test_id == test_id,
+            )
+        ).scalar_one_or_none()
+        result_id = self._upsert_result(connection, run_id, host_id, test_id, result)
+        self._replace_result_markers(connection, result_id, result.markers)
+        self._update_run_counts(connection, run_id, previous_status, result.status)
+
+    def save_results(self, run_id: str, results: List[TestResultRecord]) -> bool:
         if not self._enabled or self._engine is None:
-            return
-        host_cache: Dict[str, int] = {}
-        test_cache: Dict[str, int] = {}
+            return False
         try:
             with self._engine.begin() as connection:
-                for row in results:
-                    host_id = host_cache.get(row.host_name)
-                    if host_id is None:
-                        host_id = self._upsert_host(connection, row.host_name)
-                        host_cache[row.host_name] = host_id
-                    test_id = test_cache.get(row.test_uid)
-                    if test_id is None:
-                        test_id = self._upsert_test(connection, row)
-                        test_cache[row.test_uid] = test_id
-                    result_id = self._upsert_result(connection, run_id, host_id, test_id, row)
-                    self._replace_result_markers(connection, result_id, row.markers)
-            self._results_saved = True
+                for result in results:
+                    self._save_result(connection, run_id, result)
         except Exception as exc:
-            self._results_saved = False
+            self._write_failed = True
             warnings.warn("%s backend failed writing results: %s" % (self.display_name, exc))
+            return False
+        return True
 
     def session_finish(self, run_id: str, counters: dict) -> None:
         if not self._enabled or self._engine is None:
             self.close()
             return
         try:
-            if self._results_saved:
+            if not self._write_failed:
                 with self._engine.begin() as connection:
                     connection.execute(
                         update(test_runs)
                         .where(test_runs.c.run_id == run_id)
-                        .values(
-                            finished_at=counters.get("finished_at") or self._now_naive(),
-                            total_tests=int(counters.get("total_tests", 0)),
-                            passed_count=int(counters.get("passed_count", 0)),
-                            failed_count=int(counters.get("failed_count", 0)),
-                            skipped_count=int(counters.get("skipped_count", 0)),
-                            errored_count=int(counters.get("errored_count", 0)),
-                        )
+                        .values(finished_at=counters.get("finished_at") or self._now_naive())
                     )
         except Exception as exc:
             warnings.warn("%s backend failed updating run summary: %s" % (self.display_name, exc))

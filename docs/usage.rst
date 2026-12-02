@@ -14,8 +14,14 @@ Common runtime flow:
 
 1. Start pytest session and initialize selected backend.
 2. Collect metadata per test node.
-3. Accumulate normalized result records in memory.
-4. Persist results and final counters at session finish.
+3. At each test's teardown, commit its normalized result, captured output,
+   markers, and updated run counts in one transaction.
+4. At session finish, set ``test_runs.finished_at`` and close the backend.
+
+Completed tests are visible to other database connections immediately and to
+Grafana on its next refresh. If a result write fails, pytest warns and continues
+with the next test. Earlier commits remain visible, and the incomplete run's
+``finished_at`` stays unset.
 
 CLI Options
 -----------

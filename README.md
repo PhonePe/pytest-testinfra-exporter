@@ -20,7 +20,7 @@ This project is a lightweight reporting path for infrastructure tests: run your 
 
 ## How It Works
 
-`pytest-testinfra-exporter` installs as a pytest plugin. When reporting is enabled, it listens to the normal pytest lifecycle, normalizes each test result, and writes run, host, test, status, timing, log, and failure-tag data to the selected database backend.
+With `--storage-report`, the plugin commits each test's result as soon as its teardown finishes. The status, timing, captured output, markers, and updated run counts are visible together. Grafana shows completed tests on its next refresh (every 30 seconds in the bundled dashboards), even while the suite is still running.
 
 Grafana dashboards then query that stored data to provide an overview-first workflow:
 

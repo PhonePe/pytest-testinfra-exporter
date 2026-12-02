@@ -79,9 +79,21 @@ are deprecated aliases and no longer reset data. To deliberately reset this
 local environment, use `docker compose -f test/compose.yaml down --volumes`.
 
 The pytest output should contain a `Storage reporter` section with
-`enabled: yes`, the selected backend, and the number of buffered results.
+`enabled: yes`, the selected backend, and the number of committed results
+(`results_written`).
 The plugin disables reporting with a warning when a database connection or
 schema operation fails, so do not rely only on pytest's process exit code.
+
+To verify that results are visible *during* a run, execute this check on the
+Salt master after the editable install:
+
+```bash
+pytest -q /workspace/test/check_streaming.py
+```
+
+For each database, the second test reads the first test's captured teardown
+output, marker, and run counts through a separate connection while the run is
+still open. The check also verifies both result rows and the final run summary.
 
 ## Test the built Python package
 

@@ -600,7 +600,7 @@ class TestinfraStorageReporter:
         self._run_name = _resolve_run_name(config, self._run_started_at)
         self._reports_by_nodeid: Dict[str, Dict[str, object]] = {}
         self._metadata_by_nodeid: Dict[str, Dict[str, object]] = {}
-        self._result_rows: List[TestResultRecord] = []
+        self._results_written = 0
 
     @property
     def backend(self) -> Optional[AbstractStorageBackend]:
@@ -797,6 +797,9 @@ class TestinfraStorageReporter:
             started_at=self._run_started_at,
         )
         self._backend.session_start(run_summary)
+        if not getattr(self._backend, "enabled", True):
+            self._disable(getattr(self._backend, "disabled_reason", "backend disabled"))
+            self._backend.close()
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
@@ -833,24 +836,24 @@ class TestinfraStorageReporter:
             }
 
     def pytest_runtest_logreport(self, report):
-        """Accumulate phase reports and emit one normalized result at teardown.
+        """Keep the phases of an active test and commit its result at teardown.
 
         :param report: Pytest phase report.
         """
 
-        if not self.enabled:
+        if not self.enabled or self._backend is None:
             return
 
         nodeid = report.nodeid
-        phases = self._reports_by_nodeid.setdefault(nodeid, {})
-        phases[report.when] = report
-
         if report.when != "teardown":
+            self._reports_by_nodeid.setdefault(nodeid, {})[report.when] = report
             return
 
+        phases = self._reports_by_nodeid.pop(nodeid, {})
+        metadata = self._metadata_by_nodeid.pop(nodeid, {})
         setup_report = phases.get("setup")
         call_report = phases.get("call")
-        teardown_report = phases.get("teardown")
+        teardown_report = report
 
         phase_reports = [r for r in (setup_report, call_report, teardown_report) if r is not None]
         status = self._determine_status(setup_report, call_report, teardown_report)
@@ -883,8 +886,6 @@ class TestinfraStorageReporter:
             for key in merged_sections:
                 if extracted[key]:
                     merged_sections[key].append(extracted[key])
-
-        metadata = self._metadata_by_nodeid.get(nodeid, {})
 
         error_type = None
         error_message = None
@@ -929,68 +930,47 @@ class TestinfraStorageReporter:
                 ],
             )
 
-        self._result_rows.append(
-            TestResultRecord(
-                nodeid=nodeid,
-                test_uid=metadata.get(
-                    "test_uid",
-                    _test_uid(
-                        metadata.get("canonical_nodeid", _canonical_nodeid(nodeid)),
-                        metadata.get("test_name", _normalized_test_name(None, nodeid)),
-                        metadata.get("test_suite"),
-                        metadata.get("test_class"),
-                    ),
+        result = TestResultRecord(
+            nodeid=nodeid,
+            test_uid=metadata.get(
+                "test_uid",
+                _test_uid(
+                    metadata.get("canonical_nodeid", _canonical_nodeid(nodeid)),
+                    metadata.get("test_name", _normalized_test_name(None, nodeid)),
+                    metadata.get("test_suite"),
+                    metadata.get("test_class"),
                 ),
-                canonical_nodeid=metadata.get("canonical_nodeid", _canonical_nodeid(nodeid)),
-                test_name=metadata.get("test_name", _normalized_test_name(None, nodeid)),
-                test_suite=metadata.get("test_suite"),
-                test_class=metadata.get("test_class"),
-                host_name=metadata.get("host_name") or socket.gethostname(),
-                status=status,
-                failure_tag=failure_tag,
-                duration_ms=duration_ms,
-                started_at=started_at,
-                finished_at=finished_at,
-                error_type=error_type,
-                error_message=error_message,
-                full_trace=full_trace_text,
-                captured_log=captured_log_text,
-                captured_stdout=captured_stdout_text,
-                captured_stderr=captured_stderr_text,
-                markers=metadata.get("markers", []),
-            )
+            ),
+            canonical_nodeid=metadata.get("canonical_nodeid", _canonical_nodeid(nodeid)),
+            test_name=metadata.get("test_name", _normalized_test_name(None, nodeid)),
+            test_suite=metadata.get("test_suite"),
+            test_class=metadata.get("test_class"),
+            host_name=metadata.get("host_name") or socket.gethostname(),
+            status=status,
+            failure_tag=failure_tag,
+            duration_ms=duration_ms,
+            started_at=started_at,
+            finished_at=finished_at,
+            error_type=error_type,
+            error_message=error_message,
+            full_trace=full_trace_text,
+            captured_log=captured_log_text,
+            captured_stdout=captured_stdout_text,
+            captured_stderr=captured_stderr_text,
+            markers=metadata.get("markers", []),
         )
+        if self._backend.save_results(self._run_id, [result]):
+            self._results_written += 1
 
     def pytest_sessionfinish(self, session, exitstatus):
-        """Flush accumulated records and finalize run summary via backend.
+        """Finalize the run; completed results are already committed.
 
         :param session: Pytest session.
         :param exitstatus: Pytest exit code.
         """
 
-        if not self.enabled:
-            return
-
-        if self._backend is None:
-            return
-
-        total_tests = len(self._result_rows)
-        passed_count = sum(1 for row in self._result_rows if row.status == "pass")
-        failed_count = sum(1 for row in self._result_rows if row.status == "fail")
-        skipped_count = sum(1 for row in self._result_rows if row.status == "skipped")
-        errored_count = sum(1 for row in self._result_rows if row.status == "error")
-
-        counters = {
-            "finished_at": now_naive(self._report_tz),
-            "total_tests": total_tests,
-            "passed_count": passed_count,
-            "failed_count": failed_count,
-            "skipped_count": skipped_count,
-            "errored_count": errored_count,
-        }
-
-        self._backend.save_results(self._run_id, self._result_rows)
-        self._backend.session_finish(self._run_id, counters)
+        if self.enabled and self._backend is not None:
+            self._backend.session_finish(self._run_id, {"finished_at": now_naive(self._report_tz)})
 
     def pytest_terminal_summary(self, terminalreporter, exitstatus, config):
         """Print storage reporter summary in pytest terminal output.
@@ -1008,7 +988,7 @@ class TestinfraStorageReporter:
         terminalreporter.write_line("backend: %s" % self._backend_name)
         terminalreporter.write_line("run_id: %s" % self._run_id)
         terminalreporter.write_line("run_name: %s" % self._run_name)
-        terminalreporter.write_line("results_buffered: %d" % len(self._result_rows))
+        terminalreporter.write_line("results_written: %d" % self._results_written)
         if self._migration_result is not None:
             terminalreporter.write_line(
                 "migration_revision: %s" % self._migration_result.current_revision
